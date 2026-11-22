@@ -11,12 +11,19 @@ class MlflowParams:
     def construct_mlflow_run_name(self, params_list) -> str:
         """Construct the MLflow run name based on the parameters."""
         config_params, experiment_params = params_list
-        run_name = (
-            f"{experiment_params.llm_params.prompt_type}_"
-            f"{experiment_params.pipeline_params.input_mode}_"
-            f"{experiment_params.llm_params.llm_model}_"
-            f"{experiment_params.semantic_search_params.emb_model}"
-        )
+        if experiment_params.pipeline_params.scope3trace_mode:
+            run_name = (
+                f"scope3trace_"
+                f"{experiment_params.effective_llm_model()}_"
+                f"{experiment_params.semantic_search_params.emb_model}"
+            )
+        else:
+            run_name = (
+                f"{experiment_params.llm_params.prompt_type}_"
+                f"{experiment_params.pipeline_params.input_mode}_"
+                f"{experiment_params.llm_params.llm_model}_"
+                f"{experiment_params.semantic_search_params.emb_model}"
+            )
         self.mlflow_run_name = run_name
 
     @staticmethod
@@ -65,6 +72,9 @@ class LLMParams:
     # No default — LLM handler falls back to its class ``MODEL``
     # attribute (provider-specific) when this isn't set.
     llm_model: str = field(default=None)
+    # Model used instead of ``llm_model`` when ``scope3trace_mode`` is on.
+    # It must accept image input (e.g. gpt-4o, gpt-4.1).
+    vision_llm_model: str = field(default=None)
     prompt_type: str = field(default=None)
     prompt_role: str = field(default=None)
     prompt_KPI_definitions: str = field(default=None)
@@ -93,6 +103,10 @@ class PipelineParams:
     """Parameters for the pipeline."""
     input_mode: str = field(default='text')
     embed_only: bool = field(default=False)
+    # Scope3Trace-style run: docling text, tables, pictures and the full page
+    # image go to a vision LLM, which returns every value per page with its
+    # source and evidence. No deduplication and no final values.
+    scope3trace_mode: bool = field(default=False)
 
 
 @dataclass
@@ -102,6 +116,13 @@ class ExperimentParams:
     semantic_search_params: SemanticSearchParams = field(
         default_factory=SemanticSearchParams)
     llm_params: LLMParams = field(default_factory=LLMParams)
+
+    def effective_llm_model(self) -> str:
+        """Return the model the run calls: ``vision_llm_model`` in
+        scope3trace mode (when set), otherwise ``llm_model``."""
+        if self.pipeline_params.scope3trace_mode and self.llm_params.vision_llm_model:
+            return self.llm_params.vision_llm_model
+        return self.llm_params.llm_model
 
 
 def update_dataclass(instance, updates):

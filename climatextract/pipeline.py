@@ -40,12 +40,18 @@ class ValueRetrieverPipeline():
 
         self.input_mode = experiment_params.pipeline_params.input_mode
         self.embed_only = experiment_params.pipeline_params.embed_only
+        self.scope3trace_mode = experiment_params.pipeline_params.scope3trace_mode
 
         max_concurrent_pdfs = 20
         self.pipeline_semaphore = asyncio.Semaphore(max_concurrent_pdfs)
 
         self.page_extractor = None
-        if self.input_mode == "text+table" and not self.embed_only:
+        self.docling_page_extractor = None
+        if self.scope3trace_mode and not self.embed_only:
+            from climatextract.docling_page_extractor import DoclingPageExtractor
+
+            self.docling_page_extractor = DoclingPageExtractor()
+        elif self.input_mode == "text+table" and not self.embed_only:
             from climatextract.page_text_and_table_extractor import PageTextAndTableExtractor
 
             self.page_extractor = PageTextAndTableExtractor()
@@ -94,8 +100,11 @@ class ValueRetrieverPipeline():
 
             # save results
             final_results.append(intermediate_results)
-            save_results([intermediate_results], path_to_results, first_write,
-                         results_type="intermediate_results")
+            if self.scope3trace_mode:
+                save_page_evidence(intermediate_results, path_to_results, first_write)
+            else:
+                save_results([intermediate_results], path_to_results, first_write,
+                             results_type="intermediate_results")
             first_write = False
 
             # Update progress via console
@@ -148,6 +157,11 @@ class ValueRetrieverPipeline():
                 params=self.semantic_search_params,
                 return_df=False)
 
+            if self.scope3trace_mode:
+                page_results, num_tables = await self._collect_page_evidence(
+                    relevant_pages, filename)
+                return page_results, was_cached, num_tables
+
             if self.input_mode == "text+table":
                 if self.console and self.console.verbose:
                     self.console._console.print(
@@ -169,6 +183,65 @@ class ValueRetrieverPipeline():
     async def extract_text_from_pages(self, relevant_pages):
         """Extract text from relevant pages."""
         return [page.page_content for page in relevant_pages]
+
+    async def _collect_page_evidence(self, relevant_pages, filename: str):
+        """Scope3Trace mode: split each page with docling, ask the vision LLM once per
+        page, and return every value found with its source and evidence.
+
+        Returns ``({'doc_overview': pages_df, 'co2_emissions': candidates_df}, num_tables)``.
+        Nothing is deduplicated; unit normalization only adds per-row columns.
+        """
+        report_name_short = os.path.basename(filename)
+        if self.console and self.console.verbose:
+            self.console._console.print(
+                f"  [dim]Splitting pages of {report_name_short} with docling...[/dim]")
+        page_parts = await self.docling_page_extractor.extract_pages(
+            filename, [page.page_index + 1 for page in relevant_pages])
+
+        responses = await asyncio.gather(*(
+            self.llm.bound_run_llm(self.llm_single_prompt.build_messages(
+                parts, report_name_short, fallback_text=page.page_content))
+            for page, parts in zip(relevant_pages, page_parts)))
+
+        candidate_tables, overview_rows = [], []
+        for page, parts, (response, error) in zip(relevant_pages, page_parts, responses):
+            candidates, parsed_ok = self.llm_single_prompt.process_llm_output(
+                response, parts, pypdf_text=page.page_content)
+            page_info = {
+                'report_name': filename,
+                'report_name_short': report_name_short,
+                'page_number': parts.page_number,
+                'page_label': page.page_label,
+                'page_retrieval_score': page.vector_similarity,
+                'is_adjacent': page.is_adjacent,
+                'artifacts_dir': parts.artifacts_dir,
+            }
+            for column, value in reversed(page_info.items()):
+                candidates.insert(0, column, value)
+            candidate_tables.append(candidates)
+            overview_rows.append({
+                **page_info,
+                'n_tables': len(parts.tables),
+                'n_pictures': len(parts.pictures),
+                'n_candidates': len(candidates),
+                'docling_failed': parts.docling_failed,
+                'llm_failed': error is not None or not parsed_ok,
+                'llm_response': response.get('content', ''),
+            })
+
+        candidates = pd.concat(candidate_tables, ignore_index=True)
+        if candidates.empty:
+            for column in ('unit_normalized', 'factor', 'standardized_value'):
+                candidates[column] = pd.Series(dtype=object)
+        else:
+            candidates = helpers.get_unit_normalization_mapping(
+                candidates, "unit_raw", pipeline_output_flag=True)
+            candidates = candidates.rename(columns={"unit_raw_normalized": "unit_normalized"})
+            candidates = helpers.get_value_standardization(candidates, "value", "unit_normalized")
+
+        num_tables = sum(len(parts.tables) for parts in page_parts)
+        return {'doc_overview': pd.DataFrame(overview_rows),
+                'co2_emissions': candidates}, num_tables
 
     async def get_llm_response_from_document_foreach_page(self, doc_relevant_pages):
         """Loop over all relevant pages of a document and
@@ -307,6 +380,28 @@ def save_results(raw_results, path_to_results: str, first_write: bool, results_t
             os.path.join(path_to_results, "results_wide_format.csv"), index=False)
 
     return co2_emission_table2_w_query_responses
+
+
+PAGE_CANDIDATE_COLUMNS = [
+    'report_name', 'report_name_short', 'page_number', 'page_label', 'page_retrieval_score',
+    'is_adjacent', 'scope', 'scope_short', 'year', 'value_raw', 'value', 'unit_raw',
+    'unit_normalized', 'factor', 'standardized_value', 'label_raw', 'source_type', 'source_id',
+    'evidence', 'value_in_evidence', 'value_on_page', 'evidence_on_page', 'value_probability',
+    'artifacts_dir']
+
+
+def save_page_evidence(page_results: dict, path_to_results: str, first_write: bool):
+    """Scope3Trace mode: append one PDF's results to ``page_candidates.csv``
+    (one row per value found on a page) and ``page_overview.csv`` (one row per page).
+
+    No deduplication and no final values.
+    """
+    candidates = page_results['co2_emissions'].reindex(columns=PAGE_CANDIDATE_COLUMNS)
+    candidates.to_csv(os.path.join(path_to_results, "page_candidates.csv"),
+                      mode='w' if first_write else 'a', header=first_write, index=False)
+    page_results['doc_overview'].to_csv(os.path.join(path_to_results, "page_overview.csv"),
+                                        mode='w' if first_write else 'a', header=first_write,
+                                        index=False)
 
 
 def concat_prepare_document_wide_information_from(raw_results: List[dict]):

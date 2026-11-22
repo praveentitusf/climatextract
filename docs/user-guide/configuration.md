@@ -51,6 +51,10 @@ max_parallel_llm_prompts_running = 4
 
 # Maximum concurrent embedding API calls (adjust based on rate limits)
 max_parallel_embedding_calls = 30
+
+# Model used instead of llm_model when scope3trace_mode = true.
+# It receives page images, so it must accept image input.
+vision_llm_model = "gpt-4o"
 ```
 
 !!! note "Available LLM Models"
@@ -116,6 +120,29 @@ context_window = 0
 ```
 
 `input_mode = "text+table"` needs the table dependencies and Poppler, see the [installation guide](../getting-started/installation.md).
+
+### Page evidence mode (`scope3trace_mode`)
+
+```toml
+[extraction]
+scope3trace_mode = true   # default: false
+```
+
+This mode follows [Scope3Trace](https://arxiv.org/abs/2607.17122). For each page that the semantic search selects:
+
+1. docling splits the page into its text, its tables (as markdown) and its pictures (as image crops), and renders the whole page as an image.
+2. All of it goes to `vision_llm_model` in one call per page.
+3. The model lists every Scope 1, Scope 2 and Scope 3 total on the page. Each value comes with the number and unit exactly as printed, where it was found (`text`, `table` T1, `picture` P1 or `page_image`) and a verbatim evidence excerpt.
+4. A rule-based check flags whether the number and the evidence really occur in the page text.
+
+The run writes every value found on every page to `page_candidates.csv`. It does **not** deduplicate or pick final values, so `extract_and_evaluate()` skips the evaluation. See [Understanding Output](understanding-output.md#page-evidence-mode-output).
+
+Notes:
+
+- `input_mode` and `prompt_type` are ignored. Only Scope 3 totals are collected, not Scope 3 categories.
+- It needs docling (`pip install "climatextract[tables]"`, no Poppler) and the PDF files on disk, even when their embeddings are cached.
+- docling's page files are cached under `data/processed/docling_pages/<report>/page_<n>/` (`page.png`, `text.md`, `table_<k>.md`, `picture_<k>.png`), so later runs skip docling for those pages. Like the embeddings, the cache is keyed by file name: delete the folder if a PDF changes.
+- With MLflow enabled, the LLM traces contain the base64 page images and get large.
 
 ---
 
@@ -187,11 +214,13 @@ llm_model = "gpt-5-nano"
 emb_model = "text-embedding-ada-002"
 max_parallel_llm_prompts_running = 4
 max_parallel_embedding_calls = 30
+vision_llm_model = "gpt-4o"           # only used when scope3trace_mode = true
 
 [extraction]
 year_min = 2018
 year_max = 2024
 input_mode = "text"                   # "text" (default) or "text+table"
+scope3trace_mode = false              # per-page values with evidence, no dedup (see above)
 embed_only = false                    # only embed, skip extraction
 prompt_type = "default"               # "default" or "structured_json"
 context_window = 0                    # context window for semantic search

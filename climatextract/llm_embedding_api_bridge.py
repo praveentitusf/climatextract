@@ -278,6 +278,13 @@ class LlmHandler(ABC):
         print(f"Incured costs from this call: ${float(costs):.10f} (according to LiteLLM's cost map.)\n")
 
 
+def _to_messages(formatted_prompt: str | list[dict]) -> list[dict]:
+    """Wrap a prompt string as a single user message; pass a messages list through."""
+    if isinstance(formatted_prompt, list):
+        return formatted_prompt
+    return [{"role": "user", "content": formatted_prompt}]
+
+
 class Llm:
     """Package-side LLM wrapper.
 
@@ -333,14 +340,18 @@ class Llm:
             "total_llm_costs_in_dollar": usage["total_cost_in_dollar"],
         }
 
-    def run_llm(self, formatted_prompt: str) -> Tuple[dict, Optional[BaseException]]:
+    def run_llm(self, formatted_prompt: str | list[dict]) -> Tuple[dict, Optional[BaseException]]:
         """Singe API call to the LLM.
-        
+
+        ``formatted_prompt`` is either a prompt string (sent as one user
+        message) or a full OpenAI-style ``messages`` list, e.g. with
+        ``image_url`` content parts.
+
         Returns ``(response_dict, error)`` where ``response_dict`` has
         ``content``, ``logprobs``, ``duration``, ``cost``. On error,
         ``response_dict`` has empty ``content`` and ``logprobs=None``."""
-        
-        messages = [{"role": "user", "content": formatted_prompt}]
+
+        messages = _to_messages(formatted_prompt)
 
         start = time.perf_counter()
         try:
@@ -361,8 +372,11 @@ class Llm:
         }, None
 
 
-    async def bound_run_llm(self, formatted_prompt: str) -> Tuple[dict, Optional[BaseException]]:
+    async def bound_run_llm(self, formatted_prompt: str | list[dict]) -> Tuple[dict, Optional[BaseException]]:
         """Run the LLM under the concurrency semaphore.
+
+        ``formatted_prompt`` is either a prompt string (sent as one user
+        message) or a full OpenAI-style ``messages`` list.
 
         Returns ``(response_dict, error)`` where ``response_dict`` has
         ``content``, ``logprobs``, ``duration``, ``cost``. On error,
@@ -371,8 +385,8 @@ class Llm:
         async with self.llm_semaphore:
             return await self._run_llm(formatted_prompt)
 
-    async def _run_llm(self, formatted_prompt: str) -> Tuple[dict, Optional[BaseException]]:
-        messages = [{"role": "user", "content": formatted_prompt}]
+    async def _run_llm(self, formatted_prompt: str | list[dict]) -> Tuple[dict, Optional[BaseException]]:
+        messages = _to_messages(formatted_prompt)
         start = time.perf_counter()
         try:
             response, cost = await self.llm_handler.aget_completion_and_cost(messages)

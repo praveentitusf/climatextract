@@ -28,6 +28,10 @@ filename_list = ["data/pdfs/test_report/report.pdf"]
 # - DeepSeek-V4-Flash-0731
 llm_model = "gpt-6-luna"
 
+# Model used instead of llm_model when scope3trace_mode = true (see [extraction]).
+# It receives page images, so it must accept image input (e.g. gpt-4o, gpt-4.1).
+vision_llm_model = "gpt-4o"
+
 # Many more models are available on OpenRouter.com (llm = OpenRouterLlmHandler(), requires OPENROUTER_API_KEY)
 # llm_model = "deepseek/deepseek-v4-flash-0731:floor"
 
@@ -80,6 +84,15 @@ year_max = 2024
 # - "text": Extract text only (default)
 # - "text+table": Extract both text and tables
 input_mode = "text"
+
+# Scope3Trace-style page evidence run (default: false).
+# When true, docling extracts the text, tables and pictures of each selected
+# page and renders the whole page as an image. All of it goes to
+# vision_llm_model in one call per page. The run writes every value found on
+# each page with its source and verbatim evidence (page_candidates.csv) and
+# does NOT deduplicate or pick final values. input_mode and prompt_type are
+# ignored. Needs the "tables" extra (docling) and the PDF files on disk.
+scope3trace_mode = false
 
 # Whether to only embed documents without extraction
 embed_only = false

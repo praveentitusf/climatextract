@@ -1,6 +1,6 @@
 """Main module for ClimXtract - CO2 emissions extraction from PDF reports."""
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.util import find_spec
 import json
 import logging
@@ -269,8 +269,16 @@ def _extract_with_metadata(pdf_input: str | List[str] | None = None,
 
     # Load config (defaults + config file overrides)
     config_params, experiment_params, output_dir, _, datalake_config = _load_config(config_path)
+    scope3trace_mode = experiment_params.pipeline_params.scope3trace_mode
+    if scope3trace_mode and not experiment_params.llm_params.vision_llm_model:
+        logger.warning("scope3trace_mode is on but vision_llm_model is not set; using llm_model "
+                       "(%s). It must accept image input.", experiment_params.llm_params.llm_model)
     # Publish for adapters that need to read TOML at handler-construction time.
-    _runtime_config.set_current(experiment_params)
+    # In scope3trace mode the adapters build the vision model instead of llm_model.
+    _runtime_config.set_current(replace(
+        experiment_params,
+        llm_params=replace(experiment_params.llm_params,
+                           llm_model=experiment_params.effective_llm_model())))
 
     # Handle data lake operations with dedicated manager
     data_lake_manager = DataLakeManager(
@@ -304,9 +312,10 @@ def _extract_with_metadata(pdf_input: str | List[str] | None = None,
     # Print header and config
     console.print_header()
     console.print_config(
-        llm_model=experiment_params.llm_params.llm_model,
+        llm_model=experiment_params.effective_llm_model(),
         embedding_model=experiment_params.semantic_search_params.emb_model,
-        input_mode=experiment_params.pipeline_params.input_mode,
+        input_mode=("scope3trace (docling + page image)" if scope3trace_mode
+                    else experiment_params.pipeline_params.input_mode),
         pdf_count=len(pdf_files)
     )
 
@@ -381,7 +390,8 @@ def _extract_with_metadata(pdf_input: str | List[str] | None = None,
     if not data_lake_manager.execute_complete_workflow(
         filename_list=pdf_files,
         embeddings_repo=embeddings_repo,
-        input_mode=experiment_params.pipeline_params.input_mode
+        input_mode=experiment_params.pipeline_params.input_mode,
+        needs_pdf_files=scope3trace_mode,
     ):
         logger.warning("Data lake workflow failed.")
         return None
@@ -391,7 +401,11 @@ def _extract_with_metadata(pdf_input: str | List[str] | None = None,
             "Failed to embed the search query and save it to the database.")
 
     # Build prompt handler
-    if experiment_params.llm_params.prompt_type == 'structured_json':
+    if scope3trace_mode:
+        from climatextract.page_evidence_prompt import PageEvidencePrompt
+
+        llm_single_prompt = PageEvidencePrompt(prompt_params=experiment_params.llm_params)
+    elif experiment_params.llm_params.prompt_type == 'structured_json':
         llm_single_prompt = prompts_with_prompt_parsers.StructuredJsonPrompt(
             prompt_params=experiment_params.llm_params)
     else:
@@ -440,9 +454,12 @@ def _extract_with_metadata(pdf_input: str | List[str] | None = None,
     llm.reset_usage_counter()
     embed_model.reset_usage_counter()
 
-    # Save results
+    # Save results. In scope3trace mode the pipeline already wrote page_candidates.csv
+    # and page_overview.csv per PDF; there is no dedup and no final-value step.
     has_results = False
-    if results != [None]:
+    if scope3trace_mode:
+        has_results = True
+    elif results != [None]:
         save_results(raw_results=results,
                      path_to_results=path_to_results,
                      first_write=True,
@@ -500,6 +517,7 @@ def _extract_and_evaluate_with_metadata(
 
     # Load config (for filenames and gold standard path)
     config_params, experiment_params, output_dir, _, datalake_config = _load_config(config_path)
+    scope3trace_mode = experiment_params.pipeline_params.scope3trace_mode
 
     # If input is an empty directory, try populating it from the data lake
     data_lake_manager = DataLakeManager(
@@ -555,6 +573,12 @@ def _extract_and_evaluate_with_metadata(
         return None
 
     if not result["has_results"]:
+        result["evaluation_metrics"] = None
+        return result
+
+    if scope3trace_mode:
+        logger.warning("scope3trace_mode collects per-page candidates only and picks no final "
+                       "values; evaluation against the gold standard is skipped.")
         result["evaluation_metrics"] = None
         return result
 
@@ -653,8 +677,11 @@ def _load_config(config_path: str = "climatextract.toml", check_dependencies: bo
                 datalake_config[key] = file_config["datalake"][key]
 
     if check_dependencies:
-        _ensure_table_dependencies(experiment_params.pipeline_params.input_mode,
-                                  experiment_params.pipeline_params.embed_only)
+        if experiment_params.pipeline_params.scope3trace_mode:
+            _ensure_docling_dependency(experiment_params.pipeline_params.embed_only)
+        else:
+            _ensure_table_dependencies(experiment_params.pipeline_params.input_mode,
+                                       experiment_params.pipeline_params.embed_only)
 
     return config_params, experiment_params, output_dir, mlflow_config, datalake_config
 
@@ -683,6 +710,20 @@ def _ensure_table_dependencies(input_mode: str, embed_only: bool = False) -> Non
             "See our installation guide: "
             "https://gist-sustainability.github.io/climatextract/getting-started/installation/"
         )
+
+
+def _ensure_docling_dependency(embed_only: bool = False) -> None:
+    """Check that docling is installed for scope3trace mode, without importing it.
+
+    Poppler is not needed: docling renders the page images itself.
+    """
+    if embed_only or find_spec("docling") is not None:
+        return
+    raise ImportError(
+        "scope3trace_mode = true requires docling. "
+        'Install it with: python -m pip install "climatextract[tables]". '
+        "Then run the extraction again."
+    )
 
 
 def _resolve_pdf_input(pdf_input: str | List[str]) -> List[str]:

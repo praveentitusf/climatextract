@@ -120,6 +120,47 @@ Key columns (column names are not final):
 
 ---
 
+## Page Evidence Mode Output
+
+With `scope3trace_mode = true` (see [Configuration](configuration.md#page-evidence-mode-scope3trace_mode)) the run folder holds `page_candidates.csv`, `page_overview.csv`, `config.json` and `http_errors.log`. There is no `raw_results.csv`, `results_long_format.csv` or `results_wide_format.csv`, because this mode does not deduplicate or pick final values.
+
+### `page_candidates.csv`
+
+One row per value found on a page. If the same number appears in a sentence and in a table on that page, it gets two rows. For example:
+
+| page_number | scope | year | value_raw | unit_raw | source_type | source_id | evidence | value_on_page |
+|---|---|---|---|---|---|---|---|---|
+| 34 | 1 | 2022 | 20 | t CO2-e | table | T2 | `Greenhouse gas (GHG) emissions \| 2015 \| … \| 2022` / `GRI 305-1 Direct greenhouse gas emissions, t CO2-e (scope 1) \| 135 \| … \| 20` | True |
+
+| Column | Description |
+|--------|-------------|
+| `report_name`, `report_name_short` | PDF path and file name |
+| `page_number` | Physical page number (1-based) |
+| `page_label` | Page label from the PDF (usually the same number) |
+| `page_retrieval_score`, `is_adjacent` | Semantic search score; whether the page was only added by `context_window` |
+| `scope` | `1`, `2 (location-based)`, `2 (market-based)`, `2 (unspecified)` or `3` (Scope 3 total) |
+| `scope_short` | `1`, `2lb`, `2mb`, `2`, `3` |
+| `year` | Reporting year, empty when the model could not tell |
+| `value_raw`, `unit_raw` | Number and unit exactly as printed |
+| `value` | `value_raw` parsed as a number |
+| `unit_normalized`, `factor`, `standardized_value` | Unit after dictionary normalization and the value in t CO2e (per row) |
+| `label_raw` | Row label or phrase that names the value |
+| `source_type`, `source_id` | `text`, `table` (`T1`, …), `picture` (`P1`, …) or `page_image` |
+| `evidence` | Verbatim excerpt from the page; for tables the header row and the value row |
+| `value_in_evidence` | The number occurs in the evidence |
+| `value_on_page` | The number occurs in the page text (docling text, tables, pypdf text) |
+| `evidence_on_page` | Every line of the evidence occurs in the page text. Often False for `picture` and `page_image` sources, where the value is only in pixels |
+| `value_probability` | LLM confidence for `value_raw` (when log-probabilities are available) |
+| `artifacts_dir` | Folder with docling's files for the page (`page.png`, `text.md`, `table_<k>.md`, `picture_<k>.png`) |
+
+The three check columns only flag rows; no row is removed.
+
+### `page_overview.csv`
+
+One row per selected page: `n_tables`, `n_pictures`, `n_candidates`, `docling_failed`, `llm_failed` (call failed or the answer was not valid JSON), `artifacts_dir` and the raw `llm_response`.
+
+---
+
 ## Logs
 
 ### `config.json` or `config_and_metrics.json`

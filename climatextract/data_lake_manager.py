@@ -77,7 +77,8 @@ class DataLakeManager:
     def execute_complete_workflow(self, 
                                 filename_list: List[str],
                                 embeddings_repo,
-                                input_mode: str = "text") -> bool:
+                                input_mode: str = "text",
+                                needs_pdf_files: bool = False) -> bool:
         """Execute the complete data lake workflow using all four steps.
         
         This method orchestrates all four steps:
@@ -90,6 +91,8 @@ class DataLakeManager:
             filename_list: List of PDF file paths to process.
             embeddings_repo: Repository object for embeddings.
             input_mode: Processing mode ('text' or 'text+table').
+            needs_pdf_files: True when the run reads the PDF files even if their
+                embeddings are cached (scope3trace mode). text+table always does.
             
         Returns:
             bool: True if workflow completed successfully, False otherwise.
@@ -101,14 +104,17 @@ class DataLakeManager:
         # Step 2: Check which files need embedding
         missing_files = self.check_files_needing_embedding(filename_list, embeddings_repo)
         
-        if not missing_files and input_mode == "text":
+        needs_pdf_files = needs_pdf_files or input_mode == "text+table"
+        if not missing_files and not needs_pdf_files:
             return True
 
-        if input_mode == "text+table":
-            logging.getLogger(__name__).info("text+table mode requires PDF files for table extraction")
+        if needs_pdf_files:
+            logging.getLogger(__name__).info(
+                "This run reads the PDF files (text+table or scope3trace mode)")
 
         # Step 3: Check which files need download
-        files_to_download = self.check_files_needing_download(missing_files, filename_list, input_mode)
+        files_to_download = self.check_files_needing_download(
+            missing_files, filename_list, input_mode, needs_pdf_files)
         
         # Step 4: Download missing PDFs
         return self.download_missing_pdfs(files_to_download)
@@ -181,21 +187,23 @@ class DataLakeManager:
 
         return missing_files
     
-    def check_files_needing_download(self, missing_files: List[str], all_files: List[str], input_mode: str) -> List[str]:
+    def check_files_needing_download(self, missing_files: List[str], all_files: List[str], input_mode: str,
+                                     needs_pdf_files: bool = False) -> List[str]:
         """Step 3: Check which files need to be downloaded.
         
         Args:
             missing_files: List of files that need embedding.
             all_files: List of all PDF files in the workflow.
             input_mode: Processing mode ('text' or 'text+table').
+            needs_pdf_files: True when every PDF must be on disk (scope3trace mode).
             
         Returns:
             List[str]: List of file paths that need to be downloaded.
         """
         files_to_download = []
         
-        if input_mode == "text+table":
-            # For text+table mode: download ANY missing PDF file (regardless of embedding status)
+        if needs_pdf_files or input_mode == "text+table":
+            # These modes read the PDF: download ANY missing PDF file (regardless of embedding status)
             for filepath in all_files:
                 if not os.path.exists(filepath):
                     files_to_download.append(filepath)
